@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+from github_cache import cached_collection
 
 ALLOWED_HOSTS = ('survey.zoho.com', 'survey.zoho.eu', 'survey.zoho.in',
                  'survey.zoho.com.au', 'survey.zoho.jp', 'survey.zoho.com.cn')
@@ -36,19 +37,27 @@ def new_request(library, project, url=''):
     return data
 
 
-def list_requests(library):
-    entries = library.request('GET', 'sync_requests') or []
-    out = []
-    for row in entries:
-        if row.get('type') != 'file' or not re.fullmatch(r'[a-f0-9]{32}\.json', row.get('name', '')):
-            continue
-        try:
-            data = json.loads(library.read(row['path']))
-            if data.get('id') == row['name'][:-5] and data.get('status') in STATUS:
-                out.append(data)
-        except (ValueError, TypeError, KeyError):
-            pass
-    return sorted(out, key=lambda x: x.get('created_at', ''), reverse=True)
+def list_requests(library, *, cached=False, force=False):
+    """Read queue metadata; cache UI scans, never return a stale worker queue."""
+    def select(row):
+        return (row.get('type') == 'file' and
+                re.fullmatch(r'[a-f0-9]{32}\.json', row.get('name', '')))
+
+    def parse(row):
+        raw = library.read(row['path'])
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get('id') == row['name'][:-5] and data.get('status') in STATUS:
+            return data
+        return None
+
+    return cached_collection(
+        library, 'requests', 'sync_requests', select, parse,
+        lambda item: item.get('created_at', ''), reverse=True,
+        ttl=60 if cached else 0, cooldown=60 if cached else 0,
+        force=force, allow_stale=cached, max_new=100 if cached else None,
+    )
 
 
 def get_request(library, identifier):

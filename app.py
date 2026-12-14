@@ -2,13 +2,14 @@
 from pathlib import Path
 import tempfile
 import traceback
-import requests
+import hmac
+import time
 import pandas as pd
 import streamlit as st
 import report_engine as engine
 from openpyxl import load_workbook
 from zoho_library import Library
-from sync_queue import new_request, get_request, list_requests, update_request
+from sync_queue import new_request, get_request, list_requests
 
 st.set_page_config(page_title='Workshop Evaluation Generator', page_icon='📊', layout='wide')
 st.title('Workshop Evaluation Report Generator')
@@ -27,6 +28,18 @@ def uploaded_data(file_bytes, suffix):
 
 def save_upload(file):
     return uploaded_data(file.getvalue(), Path(file.name).suffix.lower())
+
+
+def job_timestamp(job):
+    return job.get('updated_at') or job.get('created_at') or ''
+
+
+def remember_sync_job(job):
+    known = dict(st.session_state.get('known_sync_jobs', {}))
+    known[job['id']] = job
+    st.session_state['known_sync_jobs'] = dict(sorted(
+        known.items(), key=lambda pair: job_timestamp(pair[1]), reverse=True
+    )[:30])
 
 try:
     report_template, attendance_template = templates()
@@ -51,33 +64,52 @@ if source == 'Saved Zoho project (automatic lookup)':
             st.warning('Project Library is not connected yet. Set PROJECT_LIBRARY_REPO and GITHUB_TOKEN in Streamlit Secrets.')
         else:
             library = Library(repo, token)
-            if st.button('Refresh project list') or 'library_projects' not in st.session_state:
-                st.session_state['library_projects'] = library.list_projects()
-            projects = st.session_state.get('library_projects', [])
+            refresh = st.button('Refresh project list', help='Shared cache: automatic refresh every 10 minutes, manual refresh at most once per minute.')
+            projects_available = True
+            try:
+                projects = library.list_projects(force=refresh)
+                st.session_state['library_projects'] = projects
+                if library.cache_warnings.get('projects'):
+                    st.warning(library.cache_warnings['projects'])
+            except Exception as exc:
+                projects = st.session_state.get('library_projects', [])
+                projects_available = bool(projects)
+                st.warning(f'Project list temporarily unavailable: {exc} You can still use manual PDF + Excel upload.')
             search = st.text_input('Search project name', placeholder='Arab Bank - Flex Your Agility Muscles')
             matches = [p for p in projects if search.casefold() in p['project'].casefold()]
             if matches:
                 names = {m['project']:m for m in matches}
                 chosen = st.selectbox('Matching surveys', list(names))
                 if st.button('Retrieve saved Zoho PDF and spreadsheet'):
-                    with st.spinner('Downloading private survey exports...'):
-                        pdf_data, xlsx_data = library.load_project(names[chosen])
-                    if not pdf_data.startswith(b'%PDF') or xlsx_data[:2]!=b'PK':
-                        raise ValueError('Stored files did not match expected PDF and spreadsheet formats.')
-                    st.session_state['zoho_files'] = (chosen,pdf_data,xlsx_data)
+                    try:
+                        with st.spinner('Downloading private survey exports...'):
+                            pdf_data, xlsx_data = library.load_project(names[chosen])
+                        if not pdf_data or not xlsx_data or not pdf_data.startswith(b'%PDF') or xlsx_data[:2] != b'PK':
+                            raise ValueError('Stored files did not match expected PDF and spreadsheet formats.')
+                        st.session_state['zoho_files'] = (chosen, pdf_data, xlsx_data)
+                    except Exception as exc:
+                        st.error(f'Could not retrieve the saved files: {exc}')
                 if 'zoho_files' in st.session_state:
                     project_filename, project_pdf_bytes, project_excel_bytes = st.session_state['zoho_files']
                     if project_filename != chosen:
                         project_pdf_bytes = project_excel_bytes = None
                     else:
                         st.success(f'Loaded: {project_filename} (PDF + Excel).')
-            else:
-                st.info('No saved project matches. Use Request fresh Zoho export below to sync it.')
+            elif projects_available:
+                if library.cache_warnings.get('projects'):
+                    st.info('No match in the available metadata. Try refreshing later before requesting a duplicate export.')
+                else:
+                    st.info('No saved project matches. Use Request fresh Zoho export below to sync it.')
+            # Retain a previously retrieved report in this browser session even
+            # if the project list cannot be read during a rate-limit incident.
+            elif 'zoho_files' in st.session_state:
+                if st.checkbox('Use the previously loaded survey for this report'):
+                    project_filename, project_pdf_bytes, project_excel_bytes = st.session_state['zoho_files']
+                    st.success(f'Loaded: {project_filename} (PDF + Excel).')
             st.divider()
             st.markdown('#### Request fresh Zoho exports')
-            st.caption('This starts a GitHub Actions cloud job. Your Windows computer does not need to be running. The cloud worker uses a protected Zoho session secret; no Zoho password is sent to Streamlit.')
+            st.caption('This starts a GitHub Actions job on your self-hosted Windows runner. Keep that PC and runner running. No Zoho password is sent to Streamlit.')
             project_request = st.text_input('Exact Zoho project name', value=search.strip(), key='request_project')
-            # Require both site authorization and a token allowed to dispatch this repository's workflow.
             sync_password = st.secrets.get('SYNC_BUTTON_PASSWORD', '')
             actions_token = st.secrets.get('ACTIONS_TOKEN', '')
             typed_password = st.text_input('Sync access code', type='password', key='request_password') if sync_password else ''
@@ -86,67 +118,78 @@ if source == 'Saved Zoho project (automatic lookup)':
             if not actions_token:
                 st.warning('Set ACTIONS_TOKEN in Streamlit Secrets with Actions: write permission for the workflow repository.')
             if st.button('Request fresh Zoho PDF + Excel', disabled=not (sync_password and actions_token)):
-                if typed_password != sync_password:
+                if not hmac.compare_digest(typed_password.encode('utf-8'), sync_password.encode('utf-8')):
                     st.error('Invalid sync access code.')
                 else:
-                    job = new_request(library, project_request, '')
-                    workflow_repo = repo
-                    dispatch_url = (
-                        f'https://api.github.com/repos/{workflow_repo}/actions/workflows/'
-                        'zoho-export.yml/dispatches'
-                    )
+                    job = None
                     try:
-                        response = requests.post(
-                            dispatch_url,
-                            headers={
-                                'Authorization': f'Bearer {actions_token}',
-                                'Accept': 'application/vnd.github+json',
-                                'X-GitHub-Api-Version': '2022-11-28',
-                            },
-                            json={'ref': 'main', 'inputs': {'request_id': job['id']}},
-                            timeout=25,
-                        )
-                        if response.status_code != 204:
-                            detail = response.text[:300] or f'HTTP {response.status_code}'
-                            update_request(
-                                library, job, 'error',
-                                f'Could not start GitHub Actions cloud worker: {detail}'
-                            )
-                            st.error(
-                                'The request was saved, but GitHub could not start the cloud worker. '
-                                f'Check ACTIONS_TOKEN permissions and workflow file: {detail}'
-                            )
+                        key = ' '.join(project_request.casefold().split())
+                        last = st.session_state.get('last_export_submission', {})
+                        if last.get('project') == key and time.monotonic() - last.get('time', 0) < 60:
+                            st.warning('This project was just requested. Check its existing request status before submitting again.')
                         else:
+                            # A queue write and a workflow dispatch are separate operations.
+                            # Retain the request ID even if dispatch fails or is ambiguous.
+                            job = new_request(library, project_request, '')
+                            st.session_state['last_export_submission'] = {'project': key, 'time': time.monotonic()}
                             st.session_state['active_sync_id'] = job['id']
-                            st.success('Cloud export started. You can close this page; check status later.')
-                    except requests.RequestException as exc:
-                        update_request(
-                            library, job, 'error',
-                            f'Could not reach GitHub to start the cloud worker: {exc}'
-                        )
-                        st.error(f'The request was saved, but the cloud workflow could not be started: {exc}')
-            # Keep recent requests discoverable even after the user closes the browser tab
-            # or opens Streamlit again on another device.
-            recent_requests = list_requests(library)[:10]
+                            remember_sync_job(job)
+                            dispatcher = Library(repo, actions_token)
+                            dispatcher.dispatch_workflow(job['id'])
+                            st.success('Export requested. Keep your Windows runner running and check status later.')
+                    except Exception as exc:
+                        if job is not None:
+                            # Never automatically repeat a potentially successful POST.
+                            # Leave the request pending if dispatch outcome is uncertain.
+                            st.error(f'Request {job["id"]} was saved, but dispatch could not be confirmed: {exc}. Check GitHub Actions before retrying the existing request ID.')
+                        else:
+                            st.error(f'Could not save export request: {exc}')
+            refresh_requests = st.button('Refresh recent export requests', help='Shared cache: at most one list refresh per minute.')
+            try:
+                recent_requests = list_requests(library, cached=True, force=refresh_requests)[:10]
+                if library.cache_warnings.get('requests'):
+                    st.warning(library.cache_warnings['requests'])
+            except Exception as exc:
+                recent_requests = []
+                st.warning(f'Recent requests temporarily unavailable: {exc}')
+            # Include locally submitted IDs immediately, without invalidating the
+            # entire shared queue cache. Prefer the newest known status by date.
+            combined = {item['id']: item for item in recent_requests}
+            for identifier, item in st.session_state.get('known_sync_jobs', {}).items():
+                remote = combined.get(identifier)
+                if not remote or job_timestamp(item) > job_timestamp(remote):
+                    combined[identifier] = item
+            recent_requests = sorted(combined.values(), key=lambda item: item.get('created_at', ''), reverse=True)[:10]
             if recent_requests:
-                st.markdown('#### Recent cloud export requests')
-                request_labels = [
-                    f"{item['project']}  |  {item['status'].upper()}  |  {item['id'][:8]}"
-                    for item in recent_requests
-                ]
-                selected_label = st.selectbox(
-                    'Select a recent request',
-                    request_labels,
-                    key='recent_cloud_request'
+                st.markdown('#### Recent export requests')
+                by_id = {item['id']: item for item in recent_requests}
+                selected_id = st.selectbox(
+                    'Select a recent request', list(by_id),
+                    format_func=lambda identifier: f"{by_id[identifier]['project']}  |  {by_id[identifier]['status'].upper()}  |  {identifier[:8]}",
+                    key='recent_cloud_request_id'
                 )
-                selected_id = recent_requests[request_labels.index(selected_label)]['id']
                 if st.button('Check selected request status'):
-                    job = get_request(library, selected_id)
-                    if job:
-                        st.write(f"**{job['status'].upper()}** — {job.get('message', '')}")
-                        if job['status'] == 'done':
-                            st.session_state['library_projects'] = library.list_projects()
-                            st.success('Survey updated. Refresh the project list and retrieve the saved files.')
+                    checks = st.session_state.get('last_status_checks', {})
+                    previous = checks.get(selected_id, float('-inf'))
+                    if time.monotonic() - previous < 10:
+                        st.info('Status was checked recently. The last known status is shown below.')
+                    else:
+                        checks[selected_id] = time.monotonic()
+                        st.session_state['last_status_checks'] = dict(list(checks.items())[-30:])
+                        try:
+                            job = get_request(library, selected_id)
+                            if job:
+                                remember_sync_job(job)
+                                by_id[selected_id] = job
+                                if job['status'] == 'done':
+                                    st.success('Survey updated. Refresh the project list (once the 60-second cooldown has elapsed) and retrieve the saved files.')
+                            else:
+                                st.warning('Request was not found in the GitHub queue.')
+                        except Exception as exc:
+                            st.warning(f'Could not refresh status: {exc}')
+                selected_job = by_id[selected_id]
+                st.write(f"**{selected_job['status'].upper()}** — {selected_job.get('message', '')}")
+                st.caption(f'Request ID: {selected_id}. Status is the latest known value; use Check selected request status to verify it.')
     except Exception as error:
         st.error(f'Project Library lookup failed: {error}')
 else:

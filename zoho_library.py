@@ -5,6 +5,10 @@ import re
 from urllib.parse import quote
 from pathlib import Path
 import requests
+from github_cache import (
+    cached_collection, credential_key, request_lock, check_rate_limit,
+    observe_response, GitHubRateLimitError,
+)
 
 BASE = 'https://api.github.com'
 
@@ -21,30 +25,86 @@ class Library:
         if not token:
             raise ValueError('Missing GitHub token')
         self.repo = repo
+        self.cache_key = credential_key(repo, token)
+        self.cache_warnings = {}
         self.session = requests.Session()
         self.session.headers.update({'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
                                      'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'workshop-evaluation-sync'})
 
+    def _api(self, method, endpoint, *, timeout=75, **kwargs):
+        with request_lock(self.repo):
+            check_rate_limit(self.repo)
+            response = self.session.request(
+                method, f'{BASE}/repos/{self.repo}/{endpoint}',
+                timeout=timeout, **kwargs
+            )
+            observe_response(self.repo, response)
+            return response
+
+    @staticmethod
+    def _ensure_ok(response):
+        if not response.ok:
+            raise RuntimeError(f'GitHub {response.status_code}: {response.text[:350]}')
+
     def request(self, method, path, **kwargs):
         path = quote(path, safe='/')
-        r = self.session.request(method, f'{BASE}/repos/{self.repo}/contents/{path}', timeout=75, **kwargs)
-        if r.status_code == 404:
+        response = self._api(method, f'contents/{path}', **kwargs)
+        if response.status_code == 404 and method.upper() == 'GET':
             return None
-        if not r.ok:
-            raise RuntimeError(f'GitHub {r.status_code}: {r.text[:350]}')
-        return r.json()
+        self._ensure_ok(response)
+        return response.json()
 
     def read(self, path):
         obj = self.request('GET', path)
-        if obj is None: return None
+        if obj is None:
+            return None
         if isinstance(obj, list) or obj.get('type') != 'file':
             raise ValueError(f'Not a file: {path}')
-        # The GitHub Contents API sometimes omits content for larger files.
+        # For larger private files, request raw bytes from the official API
+        # rather than sending the authentication header to a download host.
         if obj.get('encoding') == 'base64' and obj.get('content'):
             return base64.b64decode(obj['content'])
-        rr = self.session.get(obj['download_url'], timeout=90)
-        rr.raise_for_status()
+        if obj.get('size') == 0:
+            return b''
+        rr = self._api('GET', f'contents/{quote(path, safe="/")}', timeout=90,
+                       headers={'Accept': 'application/vnd.github.raw+json'})
+        self._ensure_ok(rr)
         return rr.content
+
+    def directory_entries(self, directory):
+        entries = self.request('GET', directory)
+        if entries is None:
+            return []
+        if not isinstance(entries, list):
+            raise ValueError(f'Not a directory: {directory}')
+        if len(entries) < 1000:
+            return entries
+        # Contents API limits directories to 1,000 entries. Resolve the Git
+        # tree SHA through its parent and enumerate that tree instead.
+        parent, _, name = directory.rpartition('/')
+        parent_entries = self.request('GET', parent) or []
+        match = next((e for e in parent_entries
+                      if e.get('name') == name and e.get('type') == 'dir'), None)
+        if not match or not match.get('sha'):
+            raise RuntimeError(f'Cannot enumerate large directory: {directory}')
+        response = self._api('GET', f"git/trees/{quote(match['sha'], safe='')}")
+        self._ensure_ok(response)
+        tree = response.json()
+        if tree.get('truncated'):
+            raise RuntimeError(f'GitHub truncated the tree for {directory}; refusing an incomplete scan.')
+        return [dict(name=e['path'], path=f"{directory}/{e['path']}",
+                     sha=e.get('sha'), type={'tree':'dir','blob':'file'}.get(e.get('type'),'other'))
+                for e in tree.get('tree', [])]
+
+    def dispatch_workflow(self, request_id, workflow='zoho-export.yml', ref='main'):
+        # Instantiate Library with ACTIONS_TOKEN for this operation; the same
+        # repository-wide throttle protects both application credentials.
+        response = self._api(
+            'POST', f'actions/workflows/{quote(workflow, safe="")}/dispatches', timeout=25,
+            json={'ref': ref, 'inputs': {'request_id': request_id}}
+        )
+        if response.status_code != 204:
+            raise RuntimeError(f'GitHub workflow dispatch {response.status_code}: {response.text[:300]}')
 
     def write(self, path, data, message):
         old = self.request('GET', path)
@@ -53,21 +113,24 @@ class Library:
             body['sha'] = old['sha']
         return self.request('PUT', path, json=body)
 
-    def list_projects(self):
-        directories = self.request('GET', 'zoho_exports') or []
-        result = []
-        for entry in directories:
-            if entry.get('type') != 'dir': continue
+    def list_projects(self, *, force=False):
+        def parse(entry):
             raw = self.read(f"{entry['path']}/manifest.json")
-            if not raw: continue
-            try:
-                m = json.loads(raw)
-                if m.get('project') and m.get('pdf') and m.get('excel'):
-                    m['folder'] = entry['path']
-                    result.append(m)
-            except (ValueError, KeyError):
-                pass
-        return sorted(result, key=lambda x: x['project'].casefold())
+            if not raw:
+                return None
+            manifest = json.loads(raw)
+            if not isinstance(manifest, dict) or not all(isinstance(manifest.get(k), str) and manifest[k]
+                       for k in ('project', 'pdf', 'excel')):
+                return None
+            manifest['folder'] = entry['path']
+            return manifest
+
+        return cached_collection(
+            self, 'projects', 'zoho_exports',
+            lambda entry: entry.get('type') == 'dir', parse,
+            lambda item: item['project'].casefold(),
+            ttl=600, cooldown=60, force=force, max_new=100,
+        )
 
     def save_project(self, project, pdf_path, excel_path):
         s = slug(project)
