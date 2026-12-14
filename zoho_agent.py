@@ -1,13 +1,10 @@
 """Windows background worker for Zoho Survey exports and GitHub Project Library.
 
-Key reliability changes:
-- Cache each request's verified PDF/XLSX under %APPDATA%/WorkshopEvaluationSync/downloads/<request-id>.
-- If an export already exists locally, do not repeat that Zoho export.
-- Retry transient GitHub uploads independently from Zoho exports.
-- If GitHub is offline, leave the request pending so the next worker cycle uploads
-  the cached files instead of exporting them again.
-- Recover stale "processing" requests after an interrupted run.
-- Allow an explicit retry of one failed request with --retry-request <id>.
+- Preserve verified PDF/XLSX exports in the request-specific local cache.
+- Retry GitHub uploads independently from Zoho exports.
+- Recover stale processing requests and support explicit retries.
+- On a self-hosted Windows runner, opt in to the signed-in local Chromium profile
+  using ZOHO_AUTH_MODE=local-profile. No exported session secret is needed in that mode.
 """
 import argparse
 import json
@@ -180,6 +177,67 @@ def persist_export(source, destination, validator):
     return destination
 
 
+def uses_local_profile():
+    return os.environ.get('ZOHO_AUTH_MODE', '').strip().lower() == 'local-profile'
+
+
+def open_browser_context(pw):
+    """Use the same persistent profile as zoho_login.py when explicitly selected.
+
+    Do not silently fall back to an expired secret or a blank profile in local mode.
+    The legacy secret-based mode remains available for older workflows.
+    """
+    cloud_mode = os.environ.get('GITHUB_ACTIONS', '').lower() == 'true'
+    mode = os.environ.get('ZOHO_AUTH_MODE', '').strip().lower()
+    if mode not in ('', 'local-profile', 'storage-state'):
+        raise RuntimeError('Invalid ZOHO_AUTH_MODE; use local-profile or storage-state.')
+    if mode == 'local-profile':
+        if cloud_mode and (os.name != 'nt' or os.environ.get('RUNNER_ENVIRONMENT', '') != 'self-hosted'):
+            raise RuntimeError('Local-profile authentication requires a self-hosted Windows runner.')
+        profile = CONFIG_DIR / 'chromium_profile'
+        if not profile.is_dir() or not (profile / 'Local State').is_file():
+            raise RuntimeError('Zoho login required: local Chromium profile is missing. Run Sign_In_Zoho_Once.bat as the same Windows user and close it before retrying.')
+        try:
+            context = pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile), headless=False, accept_downloads=True,
+                viewport={'width': 1500, 'height': 950}
+            )
+        except Exception as exc:
+            raise RuntimeError('Could not open the local Chromium profile. Close the Zoho sign-in window and stop the old AutoSync helper before retrying. ' + str(exc)) from exc
+        print('Using the signed-in local Windows Chromium profile (persistent authentication).', flush=True)
+        return None, context
+
+    state_json = os.environ.get('ZOHO_STORAGE_STATE_JSON', '').strip()
+    if state_json:
+        try:
+            state_data = json.loads(state_json)
+            if not isinstance(state_data, dict) or 'cookies' not in state_data:
+                raise ValueError('The JSON does not look like a Playwright storage-state file.')
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise RuntimeError('ZOHO_STORAGE_STATE_JSON is invalid. Re-export the Zoho session with zoho_login.py and update the GitHub Actions secret.') from exc
+        browser = pw.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(
+                storage_state=state_data, accept_downloads=True,
+                viewport={'width': 1500, 'height': 950}
+            )
+        except Exception:
+            browser.close()
+            raise
+        print('Using the protected Zoho session from GitHub Actions secrets.', flush=True)
+        return browser, context
+
+    if cloud_mode or mode == 'storage-state':
+        raise RuntimeError('Cloud Zoho authentication is not configured. Add the ZOHO_STORAGE_STATE_JSON repository Actions secret or explicitly configure local-profile on a self-hosted Windows runner.')
+    context = pw.chromium.launch_persistent_context(
+        user_data_dir=str(CONFIG_DIR / 'chromium_profile'),
+        headless=False, accept_downloads=True,
+        viewport={'width': 1500, 'height': 950}
+    )
+    print('Using the signed-in local Windows Chromium profile.', flush=True)
+    return None, context
+
+
 def capture_latest(project, target_url, request_id):
     """Capture missing exports only; retain completed files across upload retries."""
     folder = request_download_folder(request_id)
@@ -199,41 +257,7 @@ def capture_latest(project, target_url, request_id):
     target_url = valid_url(target_url) if target_url else 'https://survey.zoho.com/'
 
     with sync_playwright() as pw:
-        browser = None
-        state_json = os.environ.get('ZOHO_STORAGE_STATE_JSON', '').strip()
-        if state_json:
-            try:
-                state_data = json.loads(state_json)
-                if not isinstance(state_data, dict) or 'cookies' not in state_data:
-                    raise ValueError('The JSON does not look like a Playwright storage-state file.')
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise RuntimeError(
-                    'ZOHO_STORAGE_STATE_JSON is invalid. Re-export the Zoho session '
-                    'with zoho_login.py and update the GitHub Actions secret.'
-                ) from exc
-            state_file = CONFIG_DIR / 'zoho_storage_state.json'
-            state_file.write_text(json.dumps(state_data), encoding='utf-8')
-            browser = pw.chromium.launch(headless=True)
-            context = browser.new_context(
-                storage_state=str(state_file),
-                accept_downloads=True,
-                viewport={'width': 1500, 'height': 950}
-            )
-            print('Using the protected Zoho session from GitHub Actions secrets.', flush=True)
-        else:
-            if os.environ.get('GITHUB_ACTIONS', '').lower() == 'true':
-                raise RuntimeError(
-                    'Cloud Zoho authentication is not configured. Add the '
-                    'ZOHO_STORAGE_STATE_JSON repository Actions secret. '
-                    'Do not commit browser cookies or session files.'
-                )
-            context = pw.chromium.launch_persistent_context(
-                user_data_dir=str(CONFIG_DIR / 'chromium_profile'),
-                headless=False,
-                accept_downloads=True,
-                viewport={'width': 1500, 'height': 950}
-            )
-            print('Using the signed-in local Windows Chromium profile.', flush=True)
+        browser, context = open_browser_context(pw)
 
         def record(download):
             suggested = Path(download.suggested_filename).name
@@ -247,15 +271,19 @@ def capture_latest(project, target_url, request_id):
                 logging.exception('Could not save browser download for request %s', request_id)
                 raise
 
-        def attach(page):
-            page.on('download', record)
+        attached = set()
 
-        context.on('page', attach)
-        page = context.pages[0] if context.pages else context.new_page()
-        for existing_page in context.pages:
-            attach(existing_page)
+        def attach(page):
+            if page not in attached:
+                page.on('download', record)
+                attached.add(page)
 
         try:
+            context.on('page', attach)
+            page = context.pages[0] if context.pages else context.new_page()
+            for existing_page in context.pages:
+                attach(existing_page)
+
             if not open_zoho_safely(page, target_url):
                 raise RuntimeError(
                     'Zoho homepage refused navigation. Open the local browser and sign in.'
@@ -271,10 +299,8 @@ def capture_latest(project, target_url, request_id):
                 )
 
             if target_url == 'https://survey.zoho.com/':
-                # Name-only mode: go to My Surveys, filter by the company name,
-                # scroll results and click ONLY the exact complete project title.
+                # Name-only mode: go to My Surveys and select the exact complete title.
                 find_survey_by_name(page, project)
-                # The dashboard should show the full title before reports truncate it.
                 if not survey_id(page.url):
                     raise RuntimeError('Survey dashboard URL has no numeric survey ID.')
                 dashboard_title = page.get_by_text(project, exact=True)
@@ -294,7 +320,6 @@ def capture_latest(project, target_url, request_id):
                     raise RuntimeError('Survey not found at the provided URL.')
                 verify_survey_identity(page, project, target_url)
 
-            # If one file survived an earlier attempt, reuse it and export only the missing one.
             if not pdf or not is_valid_pdf(pdf_path):
                 print('Starting summary PDF export...', flush=True)
                 downloaded_pdf = export_with_retry(
@@ -321,7 +346,6 @@ def capture_latest(project, target_url, request_id):
 
             if not (is_valid_pdf(pdf_path) and is_valid_excel(excel_path)):
                 raise RuntimeError('Both fresh Zoho exports were not captured and validated.')
-
             return pdf_path, excel_path
         finally:
             try:
@@ -398,9 +422,9 @@ def process(lib, item):
             'The request can be retried when GitHub connectivity returns.',
             flush=True
         )
-        return
+        return False
 
-    # Stage 1: capture/reuse the files. A Zoho/UI error is not treated as an upload error.
+    # Stage 1: capture/reuse the files. A Zoho/UI error is not an upload error.
     try:
         pdf, excel = capture_latest(project, item.get('url', ''), request_id)
         print('Both exports are safely stored locally:', flush=True)
@@ -414,15 +438,18 @@ def process(lib, item):
             if re.search(r'login|sign in|authentication|2fa|captcha', message, re.I)
             else 'error'
         )
+        if status == 'login_required' and uses_local_profile():
+            message = ('Zoho login required. Stop the runner, open Sign_In_Zoho_Once.bat, '
+                       'sign in to Zoho Survey, press Enter to close its browser, '
+                       'restart the runner and retry the same request. ' + message)
         try:
             update_status_safely(lib, item, status, message)
         except Exception:
             logging.exception('Could not update failed capture status for %s', request_id)
         print(f'Zoho capture failed: {message}', flush=True)
-        return
+        return False
 
-    # Stage 2: upload. If GitHub/network is unavailable, keep files and requeue this
-    # request. The next pass sees the request-specific cache and skips Zoho entirely.
+    # Stage 2: upload independently of Zoho, preserving cached files on failures.
     print('Uploading PDF, Excel and project manifest to private GitHub...', flush=True)
     try:
         github_retry(
@@ -434,7 +461,11 @@ def process(lib, item):
     except Exception as exc:
         logging.exception('GitHub upload failed for request %s', request_id)
         cloud_mode = os.environ.get('GITHUB_ACTIONS', '').lower() == 'true'
-        if cloud_mode:
+        if cloud_mode and uses_local_profile():
+            message = ('PDF and Excel are cached on this Windows runner. GitHub upload failed. '
+                       'Re-run the same request to reuse the cached exports. ' + str(exc))
+            failure_status = 'error'
+        elif cloud_mode:
             message = (
                 'Zoho exports completed, but upload to the private GitHub library failed. '
                 'GitHub-hosted runner files are temporary and will not persist after this job; '
@@ -449,18 +480,7 @@ def process(lib, item):
             failure_status = 'pending'
         try:
             update_status_safely(lib, item, failure_status, message)
-            if cloud_mode:
-                print(
-                    'Cloud upload failed. This runner is temporary; a retry will repeat '
-                    'the Zoho exports.',
-                    flush=True
-                )
-            else:
-                print(
-                    'Upload is pending. Local PDF/Excel are preserved; the next worker '
-                    'cycle will retry GitHub only.',
-                    flush=True
-                )
+            print(message, flush=True)
         except Exception:
             logging.exception(
                 'Could not requeue upload for request %s; stale-processing recovery will retry it',
@@ -468,26 +488,27 @@ def process(lib, item):
             )
             print(
                 'GitHub is unreachable and queue status could not be updated. '
-                'Local exports remain cached; the worker will recover this request later.',
+                'Local exports remain cached; retry the same request after connectivity returns.',
                 flush=True
             )
-        return
+        return False
 
-    # Stage 3: mark complete. If this status write fails, stale-processing recovery
-    # will re-run the idempotent upload from the local cache, not the browser.
+    # Stage 3: mark complete only after both files are uploaded.
     try:
         update_status_safely(
             lib, item, 'done',
             'Latest PDF and XLSX saved to the private Project Library'
         )
         print('\nSUCCESS. Project files are in the private GitHub library:', project, flush=True)
+        return True
     except Exception:
         logging.exception('Files uploaded but could not mark request %s done', request_id)
         print(
             'Files were uploaded, but the completion status could not reach GitHub. '
-            'The helper will recover the status on a later cycle.',
+            'Retry the same request to recover the status.',
             flush=True
         )
+        return False
 
 
 def processing_is_stale(item):
@@ -533,7 +554,9 @@ def main():
     cfg, token = get_credentials()
     lib = Library(cfg['repo'], token)
     cloud_mode = os.environ.get('GITHUB_ACTIONS', '').lower() == 'true'
-    if cloud_mode:
+    if cloud_mode and uses_local_profile():
+        print('GitHub Actions self-hosted Windows worker active; using local Zoho profile.', flush=True)
+    elif cloud_mode:
         print('GitHub Actions Zoho cloud worker active.', flush=True)
     else:
         print('Windows Zoho sync helper active. Leave Windows signed in.', flush=True)
@@ -560,7 +583,8 @@ def main():
             )
         elif item.get('status') != 'pending':
             parser.error(f"Request status is {item.get('status')!r}; only pending or failed requests can run.")
-        process(lib, item)
+        if not process(lib, item):
+            raise SystemExit(1)
         return
 
     if args.retry_request:
@@ -576,8 +600,10 @@ def main():
         item = update_status_safely(
             lib, item, 'pending', 'Manually retried; reuse any locally cached exports'
         )
-        process(lib, item)
+        success = process(lib, item)
         if args.once:
+            if not success:
+                raise SystemExit(1)
             return
 
     while True:

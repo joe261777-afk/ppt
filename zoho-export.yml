@@ -1,0 +1,57 @@
+name: Zoho Survey Export
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Zoho sync request ID"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zoho-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: [self-hosted, Windows, X64, zoho-windows]
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout project library
+        uses: actions/checkout@v4
+
+      - name: Checkout Zoho automation source
+        uses: actions/checkout@v4
+        with:
+          repository: joe261777-afk/ppt
+          ref: main
+          path: automation
+          token: ${{ secrets.PPT_REPO_READ_TOKEN || github.token }}
+
+      - name: Verify Python 3.11
+        shell: cmd
+        run: |
+          py -3.11 --version
+          py -3.11 -m pip --version
+
+      - name: Install Python dependencies
+        shell: cmd
+        run: |
+          py -3.11 -m pip install --upgrade pip
+          py -3.11 -m pip install -r automation/requirements-desktop.txt
+          py -3.11 -m playwright install chromium
+
+      - name: Run the requested Zoho export using the local browser profile
+        shell: cmd
+        env:
+          PROJECT_LIBRARY_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ZOHO_AUTH_MODE: local-profile
+          REQUEST_ID: ${{ inputs.request_id }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          py -3.11 automation\zoho_agent.py --once --request-id "%REQUEST_ID%"
